@@ -3,7 +3,7 @@
 // Runtime types generated with workerd@1.20260504.1 2026-05-05 nodejs_compat
 declare namespace Cloudflare {
 	interface GlobalProps {
-		mainModule: typeof import("./src/index");
+		mainModule: typeof import("./src/index.ts");
 	}
 	interface Env {
 	}
