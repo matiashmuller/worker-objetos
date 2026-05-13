@@ -163,7 +163,7 @@ async function handleListTeams(body: any, env: Env): Promise<Response> {
 }
 
 // --------------------------------------------------------------
-// GRUPAL: aceptar asignación (con normalización de acentos)
+// GRUPAL: aceptar asignación (equipo como catálogo + colaboración directa)
 // --------------------------------------------------------------
 async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
   const {
@@ -204,7 +204,7 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
   const repoName = `${prefix}-${teamSlug}`;
 
   try {
-    // 1. Verificar / crear equipo
+    // 1. Verificar / crear equipo (solo como catálogo, sin agregar miembros)
     let teamSlugActual = teamSlug;
     let getTeamRes = await fetch(
       `https://api.github.com/orgs/${destOrg}/teams/${teamSlug}`,
@@ -255,17 +255,7 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
       return corsResponse({ error: "Error al verificar equipo" }, 500);
     }
 
-    // 2. Añadir miembro al equipo
-    await fetch(
-      `https://api.github.com/orgs/${destOrg}/teams/${teamSlugActual}/memberships/${username}`,
-      {
-        method: "PUT",
-        headers,
-        body: JSON.stringify({ role: "member" }),
-      }
-    ).catch((e) => console.warn("Add member warning:", e));
-
-    // 3. Verificar / crear repositorio
+    // 2. Verificar / crear repositorio
     let repoExisted = true;
     const checkRepo = await fetch(
       `https://api.github.com/repos/${destOrg}/${repoName}`,
@@ -309,8 +299,18 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
       await new Promise((r) => setTimeout(r, 2000));
     }
 
-    // 4. Asegurar permiso de escritura del equipo sobre el repositorio (SIEMPRE)
+    // 3. Asegurar permiso de escritura del equipo sobre el repositorio (simbólico, para mantener la estructura)
     await ensureTeamRepoPermission(env, destOrg, teamSlugActual, repoName, headers);
+
+    // 4. Invitar al alumno como colaborador directo del repositorio (¡sin necesidad de ser miembro de la organización!)
+    await fetch(
+      `https://api.github.com/repos/${destOrg}/${repoName}/collaborators/${username}`,
+      {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ permission: "push" }),
+      }
+    ).catch((e) => console.warn("Add collaborator warning:", e));
 
     return corsResponse(
       {
