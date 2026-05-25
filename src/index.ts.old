@@ -163,7 +163,7 @@ async function handleListTeams(body: any, env: Env): Promise<Response> {
 }
 
 // --------------------------------------------------------------
-// GRUPAL: aceptar asignación (equipo como catálogo + colaboración directa)
+// GRUPAL: aceptar asignación (con normalización de acentos + manejo owners)
 // --------------------------------------------------------------
 async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
   const {
@@ -192,19 +192,33 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
     "User-Agent": "classroom-worker",
   };
 
-  // Normalización mejorada del slug: convierte acentos a su letra base, limpia caracteres no válidos
+  // Normalización del slug: convierte acentos a su letra base, limpia caracteres no válidos
   const teamSlug = teamName
     .toLowerCase()
-    .normalize("NFD")                     // descompone letras con tilde → letra + diacrítico
-    .replace(/[\u0300-\u036f]/g, "")      // elimina los diacríticos (tilde, diéresis, etc.)
-    .replace(/[^a-z0-9-]/g, "-")          // reemplaza cualquier cosa que no sea letra, número o guion por guion
-    .replace(/-+/g, "-")                  // colapsa múltiples guiones en uno
-    .replace(/^-|-$/g, "");               // quita guiones al inicio o final
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
 
   const repoName = `${prefix}-${teamSlug}`;
 
   try {
-    // 1. Verificar / crear equipo (solo como catálogo, sin agregar miembros)
+    // 0. Verificar si el usuario es owner de la organización
+    let needsInvitation = true;
+    const membershipCheck = await fetch(
+      `https://api.github.com/orgs/${destOrg}/memberships/${username}`,
+      { headers }
+    );
+    if (membershipCheck.ok) {
+      const membership = (await membershipCheck.json()) as any;
+      if (membership.role === "admin") {
+        needsInvitation = false; // los owners no necesitan invitación
+      }
+    }
+    // Si no es miembro (404) o no es admin, sigue con needsInvitation = true
+
+    // 1. Verificar / crear equipo (catálogo)
     let teamSlugActual = teamSlug;
     let getTeamRes = await fetch(
       `https://api.github.com/orgs/${destOrg}/teams/${teamSlug}`,
@@ -299,18 +313,20 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
       await new Promise((r) => setTimeout(r, 2000));
     }
 
-    // 3. Asegurar permiso de escritura del equipo sobre el repositorio (simbólico, para mantener la estructura)
+    // 3. Asegurar permiso de escritura del equipo sobre el repositorio
     await ensureTeamRepoPermission(env, destOrg, teamSlugActual, repoName, headers);
 
-    // 4. Invitar al alumno como colaborador directo del repositorio (¡sin necesidad de ser miembro de la organización!)
-    await fetch(
-      `https://api.github.com/repos/${destOrg}/${repoName}/collaborators/${username}`,
-      {
-        method: "PUT",
-        headers,
-        body: JSON.stringify({ permission: "push" }),
-      }
-    ).catch((e) => console.warn("Add collaborator warning:", e));
+    // 4. Invitar al alumno como colaborador (si no es owner)
+    if (needsInvitation) {
+      await fetch(
+        `https://api.github.com/repos/${destOrg}/${repoName}/collaborators/${username}`,
+        {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ permission: "push" }),
+        }
+      ).catch((e) => console.warn("Add collaborator warning:", e));
+    }
 
     return corsResponse(
       {
@@ -318,6 +334,7 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
         repoUrl: `https://github.com/${destOrg}/${repoName}`,
         teamUrl: `https://github.com/orgs/${destOrg}/teams/${teamSlugActual}`,
         alreadyExisted: repoExisted,
+        needsInvitation,
       },
       200
     );

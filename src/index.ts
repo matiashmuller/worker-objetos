@@ -1,5 +1,6 @@
 export interface Env {
   GITHUB_TOKEN: string;
+  DEFAULT_TOTP_SECRET?: string;
 }
 
 interface GitHubTeam {
@@ -18,44 +19,87 @@ function corsResponse(body: any, status: number): Response {
   return new Response(body !== null ? JSON.stringify(body) : null, { status, headers });
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    if (request.method === "OPTIONS") return corsResponse(null, 204);
-    if (request.method !== "POST") return corsResponse({ error: "Método no permitido" }, 405);
+// --------------------------------------------------------------
+// TOTP Utilities (sin dependencias externas)
+// --------------------------------------------------------------
+const base32Chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
-    let body: any;
-    try {
-      body = await request.json();
-    } catch {
-      return corsResponse({ error: "Body inválido" }, 400);
+function base32ToBytes(base32: string): Uint8Array {
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (let i = 0; i < base32.length; i++) {
+    const idx = base32Chars.indexOf(base32[i].toUpperCase());
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >> (bits - 8)) & 0xff);
+      bits -= 8;
     }
+  }
+  return new Uint8Array(bytes);
+}
 
-    const { type } = body;
+async function generateTOTP(secretBase32: string, timestamp: number = Date.now()): Promise<string> {
+  const key = base32ToBytes(secretBase32);
+  const counter = BigInt(Math.floor(timestamp / 1000 / 30));
 
-    if (type === "group") {
-      const { action } = body;
-      if (action === "list-teams") {
-        return await handleListTeams(body, env);
-      } else if (action === "accept") {
-        return await handleAcceptGroup(body, env);
-      } else {
-        return corsResponse({ error: "Acción no válida. Usa 'list-teams' o 'accept'." }, 400);
-      }
-    }
+  const counterBytes = new Uint8Array(8);
 
-    if (type === "individual") {
-      return await handleIndividual(body, env);
-    }
+  let temp = counter;
 
-    return corsResponse({ error: "Tipo no válido. Usa 'individual' o 'group'." }, 400);
-  },
-};
+  for (let i = 7; i >= 0; i--) {
+    counterBytes[i] = Number(temp & 0xffn);
+    temp >>= 8n;
+  }
+  const cryptoKey = await crypto.subtle.importKey(
+    'raw',
+    key,
+    { name: 'HMAC', hash: 'SHA-1' },
+    false,
+    ['sign']
+  );
+  const hmac = await crypto.subtle.sign('HMAC', cryptoKey, counterBytes);
+  const hash = new Uint8Array(hmac);
+  const offset = hash[hash.length - 1] & 0xf;
+  const code =
+    ((hash[offset] & 0x7f) << 24) |
+    ((hash[offset + 1] & 0xff) << 16) |
+    ((hash[offset + 2] & 0xff) << 8) |
+    (hash[offset + 3] & 0xff);
+  const digits = code % 1000000;
+  return digits.toString().padStart(6, '0');
+}
+
+async function verifyTOTP(
+  token: string,
+  secretBase32: string
+): Promise<boolean> {
+  const expected = await generateTOTP(secretBase32)
+
+  return expected === token
+}
 
 // --------------------------------------------------------------
-// INDIVIDUAL (ORIGINAL, SIN MODIFICAR)
+// HANDLERS
 // --------------------------------------------------------------
+
 async function handleIndividual(body: any, env: Env): Promise<Response> {
-  const { template, templateOrg, destOrg, username, prefix, isPrivate } = body;
+  const { template, templateOrg, destOrg, username, prefix, isPrivate, totpCode, totpSecret } = body;
+
+  // Validación TOTP
+  if (totpCode) {
+    const secret = totpSecret || env.DEFAULT_TOTP_SECRET;
+    if (!secret) {
+      return corsResponse({ error: "TOTP requerido pero no configurado" }, 400);
+    }
+    const isValid = await verifyTOTP(totpCode, secret);
+    if (!isValid) {
+      return corsResponse({ error: "Código TOTP inválido" }, 400);
+    }
+  }
+
   if (!template || !templateOrg || !destOrg || !prefix || !username) {
     return corsResponse({ error: "Faltan parámetros para asignación individual" }, 400);
   }
@@ -116,9 +160,6 @@ async function handleIndividual(body: any, env: Env): Promise<Response> {
   }
 }
 
-// --------------------------------------------------------------
-// GRUPAL: listar equipos
-// --------------------------------------------------------------
 async function handleListTeams(body: any, env: Env): Promise<Response> {
   const { destOrg } = body;
   if (!destOrg) return corsResponse({ error: "Falta destOrg" }, 400);
@@ -162,9 +203,6 @@ async function handleListTeams(body: any, env: Env): Promise<Response> {
   return corsResponse({ teams: teamsList }, 200);
 }
 
-// --------------------------------------------------------------
-// GRUPAL: aceptar asignación (con normalización de acentos + manejo owners)
-// --------------------------------------------------------------
 async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
   const {
     prefix,
@@ -175,7 +213,21 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
     isPrivate = true,
     mode,
     teamName,
+    totpCode,
+    totpSecret,
   } = body;
+
+  // Validación TOTP
+  if (totpCode) {
+    const secret = totpSecret || env.DEFAULT_TOTP_SECRET;
+    if (!secret) {
+      return corsResponse({ error: "TOTP requerido pero no configurado" }, 400);
+    }
+    const isValid = await verifyTOTP(totpCode, secret);
+    if (!isValid) {
+      return corsResponse({ error: "Código TOTP inválido" }, 400);
+    }
+  }
 
   if (!prefix || !username || !destOrg || !templateOrg || !templateRepo || !mode || !teamName) {
     return corsResponse({ error: "Faltan parámetros requeridos" }, 400);
@@ -192,7 +244,6 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
     "User-Agent": "classroom-worker",
   };
 
-  // Normalización del slug: convierte acentos a su letra base, limpia caracteres no válidos
   const teamSlug = teamName
     .toLowerCase()
     .normalize("NFD")
@@ -204,7 +255,6 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
   const repoName = `${prefix}-${teamSlug}`;
 
   try {
-    // 0. Verificar si el usuario es owner de la organización
     let needsInvitation = true;
     const membershipCheck = await fetch(
       `https://api.github.com/orgs/${destOrg}/memberships/${username}`,
@@ -213,12 +263,10 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
     if (membershipCheck.ok) {
       const membership = (await membershipCheck.json()) as any;
       if (membership.role === "admin") {
-        needsInvitation = false; // los owners no necesitan invitación
+        needsInvitation = false;
       }
     }
-    // Si no es miembro (404) o no es admin, sigue con needsInvitation = true
 
-    // 1. Verificar / crear equipo (catálogo)
     let teamSlugActual = teamSlug;
     let getTeamRes = await fetch(
       `https://api.github.com/orgs/${destOrg}/teams/${teamSlug}`,
@@ -229,7 +277,6 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
       if (mode === "join") {
         return corsResponse({ error: `El equipo '${teamName}' no existe` }, 404);
       }
-      // Crear equipo
       const createRes = await fetch(`https://api.github.com/orgs/${destOrg}/teams`, {
         method: "POST",
         headers,
@@ -246,7 +293,6 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
       const newTeam = (await createRes.json()) as GitHubTeam;
       teamSlugActual = newTeam.slug;
 
-      // Esperar a que el equipo sea accesible
       let teamReady = false;
       for (let i = 0; i < 10; i++) {
         const check = await fetch(
@@ -269,7 +315,6 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
       return corsResponse({ error: "Error al verificar equipo" }, 500);
     }
 
-    // 2. Verificar / crear repositorio
     let repoExisted = true;
     const checkRepo = await fetch(
       `https://api.github.com/repos/${destOrg}/${repoName}`,
@@ -313,10 +358,8 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
       await new Promise((r) => setTimeout(r, 2000));
     }
 
-    // 3. Asegurar permiso de escritura del equipo sobre el repositorio
     await ensureTeamRepoPermission(env, destOrg, teamSlugActual, repoName, headers);
 
-    // 4. Invitar al alumno como colaborador (si no es owner)
     if (needsInvitation) {
       await fetch(
         `https://api.github.com/repos/${destOrg}/${repoName}/collaborators/${username}`,
@@ -344,9 +387,6 @@ async function handleAcceptGroup(body: any, env: Env): Promise<Response> {
   }
 }
 
-// --------------------------------------------------------------
-// Función auxiliar para garantizar permiso del team sobre el repo
-// --------------------------------------------------------------
 async function ensureTeamRepoPermission(
   env: Env,
   org: string,
@@ -377,3 +417,36 @@ async function ensureTeamRepoPermission(
   }
   throw new Error("No se pudo asignar permiso de escritura después de reintentos");
 }
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    if (request.method === "OPTIONS") return corsResponse(null, 204);
+    if (request.method !== "POST") return corsResponse({ error: "Método no permitido" }, 405);
+
+    let body: any;
+    try {
+      body = await request.json();
+    } catch {
+      return corsResponse({ error: "Body inválido" }, 400);
+    }
+
+    const { type } = body;
+
+    if (type === "group") {
+      const { action } = body;
+      if (action === "list-teams") {
+        return await handleListTeams(body, env);
+      } else if (action === "accept") {
+        return await handleAcceptGroup(body, env);
+      } else {
+        return corsResponse({ error: "Acción no válida. Usa 'list-teams' o 'accept'." }, 400);
+      }
+    }
+
+    if (type === "individual") {
+      return await handleIndividual(body, env);
+    }
+
+    return corsResponse({ error: "Tipo no válido. Usa 'individual' o 'group'." }, 400);
+  },
+};
